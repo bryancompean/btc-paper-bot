@@ -369,5 +369,52 @@ account=fresh();save();render();
 setInterval(()=>{tick();draw()},500);
 render();connect();
 </script>
+
+<script>
+let retryDelay = 2000;
+let nextRetry = Date.now() + 10000;
+
+function autoReconnect() {
+  const now = Date.now();
+
+  if (connected && lastTrade &&
+      now - lastTrade < 10000) {
+    retryDelay = 2000;
+    nextRetry = now;
+    return;
+  }
+
+  if (now < nextRetry) return;
+
+  connected = false;
+  valid = false;
+
+  nextRetry = now + Math.max(10000, retryDelay);
+
+  try {
+    connect();
+    $('connection').textContent =
+      'AUTO RECONNECTING...';
+  } catch (error) {
+    console.error(error);
+  }
+
+  retryDelay = Math.min(retryDelay * 2, 30000);
+}
+
+setInterval(autoReconnect, 2000);
+
+document.addEventListener(
+  'visibilitychange', () => {
+    if (!document.hidden) autoReconnect();
+  }
+);
+
+window.addEventListener('online', () => {
+  nextRetry = 0;
+  autoReconnect();
+});
+</script>
+
 </body>
 </html>
