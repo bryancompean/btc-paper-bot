@@ -1,0 +1,373 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BTC Paper Bot Pro</title>
+<style>
+*{box-sizing:border-box}
+body{background:#0b1019;color:#edf2fa;font:14px system-ui;margin:14px}
+h1{font-size:34px;margin:8px 0}
+h2{font-size:20px}
+small{color:#94a3b8}
+.card{background:#151e2c;padding:15px;border-radius:12px;margin:10px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.metric{background:#1c293a;padding:12px;border-radius:8px}
+.metric b{display:block;font-size:22px;margin-top:5px}
+.green{color:#34d399}
+.red{color:#fb7185}
+button{background:#26364c;color:white;border:1px solid #475569;padding:12px;border-radius:8px}
+canvas{width:100%;height:320px;background:#101824;border-radius:8px}
+#indicators{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+#indicators div{background:#202c3c;padding:9px;border-radius:6px}
+#history p{border-bottom:1px solid #334155;padding:8px}
+</style>
+</head>
+<body>
+<h2>BTC PAPER BOT PRO</h2>
+<small>5 MINUTE CONTRACT SIMULATOR</small>
+<p id="connection">Connecting to Coinbase...</p>
+<div class="card">
+<small>VIRTUAL ACCOUNT BALANCE</small>
+<h1 id="balance" class="green">$15.00</h1>
+<div class="grid">
+<div class="metric">Daily P&L<b id="daily">$0.00</b></div>
+<div class="metric">Total P&L<b id="profit">$0.00</b></div>
+<div class="metric">Win rate<b id="rate">--</b></div>
+<div class="metric">Wins / Losses<b id="record">0 / 0</b></div>
+</div>
+<p>$5 per trade | $10 daily loss limit</p>
+<button id="pause">Pause bot</button>
+<button id="reconnect">Reconnect</button>
+</div>
+
+<div class="card">
+<small>BTC/USD LIVE PRICE</small>
+<h1 id="price">--</h1>
+<div class="grid">
+<div class="metric">Price to beat<b id="reference">--</b></div>
+<div class="metric">Time remaining<b id="timer">--</b></div>
+</div>
+<h2 id="state">Waiting for data</h2>
+<p id="score">0/12 confirmations</p>
+<canvas id="chart"></canvas>
+<small>Green zones: Demand | Red zones: Supply</small>
+</div>
+
+<div class="card">
+<h2>12 Indicator Engine</h2>
+<div id="indicators"></div>
+</div>
+
+<div class="card">
+<h2>Trade History</h2>
+<div id="history">No trades yet.</div>
+<button id="reset">Reset virtual account</button>
+</div>
+
+<small>SIMULATION ONLY. Uses Coinbase prices and fixed 50-cent hypothetical contracts. No actual Polymarket orders, odds, fees or settlement data. Keep Safari open.</small>
+
+<script>
+const $=id=>document.getElementById(id);
+const money=x=>'$'+x.toFixed(2);
+const avg=a=>a.reduce((s,x)=>s+x,0)/a.length;
+const tail=(a,n)=>a.slice(-n);
+const ema=(a,n)=>a.reduce((p,v,i)=>i?p+(v-p)*2/(n+1):v,0);
+const sign=x=>Math.sign(x);
+const STAKE=5,LIMIT=10,REQUIRED=11;
+const KEY='btc-paper-bot-v2';
+const fresh=()=>({
+balance:15,history:[],open:null,
+day:'',daily:0,paused:false,lastRound:null
+});
+let account=fresh();
+try{
+const saved=localStorage.getItem(KEY);
+if(saved)account=JSON.parse(saved);
+}catch(e){}
+
+let bars=[],cur=null,zones=[],socket;
+let round=null,ref=null,valid=false;
+let bull=0,bear=0,lastTrade=0;
+let ready=false,connected=false;
+const day=t=>new Date(t).toLocaleDateString(
+'en-CA',{timeZone:'America/Chicago'});
+
+function save(){
+try{localStorage.setItem(KEY,JSON.stringify(account))}
+catch(e){}
+}
+
+function render(){
+let w=account.history.filter(x=>x.result==='WIN').length;
+let l=account.history.filter(x=>x.result==='LOSS').length;
+$('balance').textContent=money(account.balance);
+$('daily').textContent=money(account.daily);
+$('profit').textContent=money(account.balance+(account.open?STAKE:0)-15);
+$('record').textContent=w+' / '+l;
+$('rate').textContent=w+l?(100*w/(w+l)).toFixed(1)+'%':'--';
+$('pause').textContent=account.paused?'Resume bot':'Pause bot';
+$('history').innerHTML=account.history.slice(-50).reverse().map(t=>
+`<p>${new Date(t.round).toLocaleString()}<br>
+${t.side} | <b class="${t.pnl>0?'green':t.pnl<0?'red':''}">${t.result} ${money(t.pnl)}</b></p>`
+).join('')||'No trades yet.';
+}
+
+function settle(result,exit){
+if(!account.open)return;
+let pnl=result==='WIN'?STAKE:result==='LOSS'?-STAKE:0;
+account.balance+=STAKE+pnl;
+account.daily+=pnl;
+account.history.push({...account.open,result,pnl,exit});
+account.open=null;
+save();render();
+}
+
+function evaluate(){
+let a=bars,c=a.map(x=>x.c),n=a.length,k=a[n-1];
+zones=zones.filter(z=>z.d?k.c>=z.lo:k.c<=z.hi);
+if(n>=5){
+let p=a[n-3],w=tail(a,5);
+if(p.l===Math.min(...w.map(x=>x.l)))
+zones.push({d:true,lo:p.l,hi:Math.max(p.o,p.c),t:p.t});
+if(p.h===Math.max(...w.map(x=>x.h)))
+zones.push({d:false,lo:Math.min(p.o,p.c),hi:p.h,t:p.t});
+zones=tail(zones,16);
+}
+if(n<60){ready=false;return}
+ready=true;
+let d=tail(c.slice(1).map((x,i)=>x-c[i]),14);
+let g=avg(d.map(x=>Math.max(x,0)));
+let l=avg(d.map(x=>Math.max(-x,0)));
+let rsi=g+l?100*g/(g+l):50;
+let mac=c.map((_,i)=>ema(c.slice(0,i+1),12)-ema(c.slice(0,i+1),26));
+let w=tail(a,14);
+let hi=Math.max(...w.map(x=>x.h));
+let lo=Math.min(...w.map(x=>x.l));
+let st=hi===lo?50:100*(k.c-lo)/(hi-lo);
+let vw=tail(a,40);
+let volume=vw.reduce((s,x)=>s+x.v,0);
+let vwap=volume?vw.reduce((s,x)=>s+x.v*(x.h+x.l+x.c)/3,0)/volume:k.c;
+let tp=tail(a,20).map(x=>(x.h+x.l+x.c)/3);
+let mean=avg(tp);
+let dev=avg(tp.map(x=>Math.abs(x-mean)));
+let cci=dev?(tp[tp.length-1]-mean)/(.015*dev):0;
+let ob=tail(a,15);
+let obv=ob.slice(1).reduce((s,x,i)=>s+sign(x.c-ob[i].c)*x.v,0);
+let pos=0,neg=0;
+for(let i=1;i<ob.length;i++){
+let x=ob[i],y=ob[i-1];
+let p=(x.h+x.l+x.c)/3;
+let q=(y.h+y.l+y.c)/3;
+if(p>q)pos+=p*x.v;
+if(p<q)neg+=p*x.v;
+}
+let votes=[
+['EMA 9/21',ema(c,9)-ema(c,21)],
+['EMA 21/50',ema(c,21)-ema(c,50)],
+['RSI',rsi-50],
+['MACD',mac[mac.length-1]-ema(mac,9)],
+['Stochastic',st-50],
+['VWAP',k.c-vwap],
+['Bollinger',k.c-avg(tail(c,20))],
+['ROC',k.c-c[n-10]],
+['CCI',cci],
+['OBV',obv],
+['MFI',pos-neg],
+['Trade Delta',tail(a,5).reduce((s,x)=>s+x.delta,0)]
+];
+bull=votes.filter(x=>x[1]>0).length;
+bear=votes.filter(x=>x[1]<0).length;
+$('score').textContent=`Bullish ${bull}/12 | Bearish ${bear}/12`;
+$('indicators').innerHTML=votes.map(([name,v])=>
+`<div>${name}<br><b class="${v>0?'green':v<0?'red':''}">${v>0?'BULLISH':v<0?'BEARISH':'NEUTRAL'}</b></div>`
+).join('');
+}
+
+function connect(){
+if(socket){socket.onclose=null;socket.close()}
+connected=false;valid=false;
+cur=null;bars=[];zones=[];ready=false;
+bull=0;bear=0;round=null;ref=null;
+$('connection').textContent='Connecting...';
+socket=new WebSocket('wss://ws-feed.exchange.coinbase.com');
+socket.onopen=()=>{
+connected=true;
+socket.send(JSON.stringify({
+type:'subscribe',product_ids:['BTC-USD'],
+channels:['matches','heartbeat']
+}));
+};
+socket.onclose=()=>{
+connected=false;valid=false;
+$('connection').textContent='Disconnected - reconnect';
+};
+socket.onerror=()=>{
+connected=false;valid=false;
+$('connection').textContent='Connection error';
+};
+socket.onmessage=e=>{
+let m=JSON.parse(e.data);
+if(m.type!=='match')return;
+let p=Number(m.price),v=Number(m.size);
+let ts=Date.parse(m.time);
+if(!Number.isFinite(p)||!Number.isFinite(ts)||!Number.isFinite(v))return;
+let t=Math.floor(ts/15000)*15000;
+let r=Math.floor(ts/300000)*300000;
+if(cur&&t<cur.t)return;
+let gap=cur?t-cur.t:Infinity;
+let contiguous=cur&&gap===15000;
+if(gap>15000){
+bars=[];zones=[];ready=false;
+bull=0;bear=0;valid=false;
+}
+if(account.day!==day(ts)){
+account.day=day(ts);
+account.daily=0;save();
+}
+if(r!==round){
+valid=Boolean(contiguous&&t===r);
+if(account.open&&account.open.round<r){
+if(valid&&r===account.open.round+300000){
+let up=p>=account.open.ref;
+settle((account.open.side==='UP')===up?'WIN':'LOSS',p);
+}else settle('VOID',null);
+}
+round=r;
+ref=valid?p:null;
+}
+if(!cur||t>cur.t){
+if(cur&&contiguous){
+bars.push(cur);
+bars=tail(bars,300);
+evaluate();
+}
+cur={t,o:p,h:p,l:p,c:p,v:0,delta:0};
+}
+cur.h=Math.max(cur.h,p);
+cur.l=Math.min(cur.l,p);
+cur.c=p;cur.v+=v;
+cur.delta+=m.side==='sell'?v:-v;
+lastTrade=Date.now();
+$('price').textContent=money(p);
+$('connection').textContent='LIVE - Coinbase BTC/USD';
+};
+}
+
+function tick(){
+if(!cur)return;
+let remaining=Math.max(0,Math.ceil((round+300000-Date.now())/1000));
+$('timer').textContent=Math.floor(remaining/60)+':'+String(remaining%60).padStart(2,'0');
+$('reference').textContent=ref===null?'--':money(ref);
+let state='';
+if(!connected||Date.now()-lastTrade>10000){
+state='STALE FEED - NO ENTRIES';
+valid=false;
+}else if(account.open){
+state='OPEN: '+account.open.side+' | $5';
+}else if(account.paused){
+state='BOT PAUSED';
+}else if(account.daily-STAKE < -LIMIT){
+state='DAILY LOSS LIMIT REACHED';
+}else if(account.balance<STAKE){
+state='INSUFFICIENT BALANCE';
+}else if(!ready){
+state='Warming up: '+bars.length+'/60 candles';
+}else if(!valid||ref===null){
+state='Waiting for next full round';
+}else if(account.lastRound===round){
+state='Already traded this round';
+}else if(remaining<60||remaining>240){
+state='Outside entry window';
+}else{
+let side=bull>=REQUIRED&&cur.c>ref?'UP':
+bear>=REQUIRED&&cur.c<ref?'DOWN':null;
+if(side){
+account.balance-=STAKE;
+account.open={
+round,side,ref,entry:cur.c,time:Date.now()
+};
+account.lastRound=round;
+save();render();
+state='OPEN: '+side+' | $5';
+}else state='WAITING FOR 11/12';
+}
+$('state').textContent=state;
+}
+
+function draw(){
+let cv=$('chart'),w=cv.clientWidth,h=cv.clientHeight;
+let d=devicePixelRatio||1;
+if(cv.width!==Math.round(w*d)||cv.height!==Math.round(h*d)){
+cv.width=Math.round(w*d);
+cv.height=Math.round(h*d);
+}
+let g=cv.getContext('2d');
+g.setTransform(d,0,0,d,0,0);
+g.clearRect(0,0,w,h);
+let a=tail(bars.concat(cur?[cur]:[]),60);
+if(!a.length)return;
+let lo=Math.min(...a.map(x=>x.l));
+let hi=Math.max(...a.map(x=>x.h));
+let pad=Math.max(1,(hi-lo)*.1);
+lo-=pad;hi+=pad;
+let right=w-65,step=right/Math.max(a.length,20);
+let y=p=>10+(hi-p)/(hi-lo)*(h-30);
+let x=i=>(i+.5)*step;
+g.font='10px system-ui';
+for(let i=0;i<6;i++){
+let p=lo+(hi-lo)*i/5,Y=y(p);
+g.strokeStyle='#293546';
+g.beginPath();g.moveTo(0,Y);g.lineTo(right,Y);g.stroke();
+g.fillStyle='#94a3b8';
+g.fillText(p.toFixed(1),right+3,Y);
+}
+for(let z of zones){
+if(z.hi<lo||z.lo>hi)continue;
+let i=a.findIndex(b=>b.t>=z.t);
+if(i<0)continue;
+g.fillStyle=z.d?'#34d39935':'#fb718535';
+g.fillRect(x(i),y(Math.min(hi,z.hi)),right-x(i),
+Math.max(2,y(Math.max(lo,z.lo))-y(Math.min(hi,z.hi))));
+}
+a.forEach((b,i)=>{
+let X=x(i);
+g.fillStyle=g.strokeStyle=b.c>=b.o?'#34d399':'#fb7185';
+g.beginPath();g.moveTo(X,y(b.h));g.lineTo(X,y(b.l));g.stroke();
+g.fillRect(X-step*.32,y(Math.max(b.o,b.c)),step*.64,
+Math.max(1,Math.abs(y(b.o)-y(b.c))));
+});
+if(ref!==null&&ref>=lo&&ref<=hi){
+g.strokeStyle='#facc15';
+g.setLineDash([4,4]);
+g.beginPath();g.moveTo(0,y(ref));g.lineTo(right,y(ref));g.stroke();
+g.setLineDash([]);
+g.fillStyle='#facc15';
+g.fillText('PRICE TO BEAT',5,y(ref)-4);
+}
+let trades=account.history.concat(account.open?[account.open]:[]);
+for(let tr of trades){
+let t=Math.floor(tr.time/15000)*15000;
+let i=a.findIndex(b=>b.t===t);
+if(i<0)continue;
+g.fillStyle=tr.side==='UP'?'#34d399':'#fb7185';
+g.fillText(tr.side,x(i),y(tr.entry)+(tr.side==='UP'?14:-8));
+}
+}
+
+$('pause').onclick=()=>{
+account.paused=!account.paused;
+save();render();
+};
+$('reconnect').onclick=connect;
+$('reset').onclick=()=>{
+if(confirm('Reset virtual balance to $15 and erase trade history?')){
+account=fresh();save();render();
+}
+};
+setInterval(()=>{tick();draw()},500);
+render();connect();
+</script>
+</body>
+</html>
